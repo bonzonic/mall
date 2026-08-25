@@ -107,13 +107,24 @@ contributor would get wrong — write it up there without being asked.
   stale creation date.
 - **Link related notes** with `[[wikilinks]]`, and keep `Architecture overview.md` as the
   index.
-- **Every question I ask about how something works goes in `architecture/FAQ.md`**, answer
-  included, newest at the bottom — whether or not I ask you to put it there. If an answer
-  grows into a topic of its own, give it its own note and leave a pointer in the FAQ.
-  - Add a row to the FAQ's **Index** table in the same edit, or it goes stale immediately.
-  - Question headings are `##` and must be plain text — **no backticks, angle brackets or
-    pipes**. Obsidian's `[[#Heading]]` links match the heading literally, and a `|` also
-    breaks the index table cell.
+- **Every question I ask about how the mall works gets written up**, answer included —
+  whether or not I ask you to put it there.
+  - **Scope: the mall itself** — its code, architecture, data model, rendering, deployment.
+    Questions about my tooling rather than the project — Obsidian plugins, editor setup,
+    shell quirks, Claude Code itself — do **not** get written up. Answer them in chat.
+  - **It goes in the `## FAQ` section of the note that owns the topic**, newest at the
+    bottom, so the answer sits next to the reference material it depends on. Add the
+    section if the note does not have one yet.
+  - **`architecture/FAQ.md` is only the general FAQ** — for questions no note owns. When
+    several pile up there on one subject, that subject has earned its own note: move them
+    and leave a pointer.
+  - If a single answer grows into a topic of its own, promote it to its own note the same
+    way. `How three.js works.md` came out of the FAQ this way.
+  - Add a row to that section's **Index** table in the same edit, or it goes stale
+    immediately. Keep the counts in `Architecture overview.md` in step too.
+  - Question headings are `###` inside a note's `## FAQ` section, `##` in the general FAQ,
+    and must be plain text — **no backticks, angle brackets or pipes**. Obsidian's
+    `[[#Heading]]` links match the heading literally, and a `|` also breaks the index cell.
 - Mark anything superseded rather than deleting it — knowing what we tried and dropped is
   most of the value.
 
