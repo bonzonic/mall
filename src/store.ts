@@ -1,36 +1,41 @@
 import { create } from 'zustand'
+import { COMPONENT_BY_ID, QUICK_PICKS } from './components'
+import type { Component, Rot } from './components'
 
 export const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`
 
-export type BlockType = {
-  id: string
-  label: string
-  color: string
-  opacity?: number
-  solid: boolean
-}
+/**
+ * Every zone is this many courses tall, ground level through y = HEIGHT - 1.
+ * `inBounds` tests `y < height`, so this is the count, not the top index.
+ */
+export const HEIGHT = 5
 
-export const BLOCK_TYPES: BlockType[] = [
-  { id: 'floor', label: 'Floor', color: '#cfc7b8', solid: false },
-  { id: 'wall', label: 'Wall', color: '#e6e1d7', solid: true },
-  { id: 'glass', label: 'Glass', color: '#8fbccb', opacity: 0.4, solid: true },
-  { id: 'planter', label: 'Planter', color: '#6f8f5f',  solid: true },
-  { id: 'desk', label: 'Desk', color: '#9b7b52',  solid: true },
-  { id: 'accent', label: 'Accent', color: '#c25a4a', solid: true },
-]
+/** A transient message in the bottom-right corner. */
+export type Notice = { id: number; text: string }
 
-export const BLOCK_BY_ID: Record<string, BlockType> = Object.fromEntries(
-  BLOCK_TYPES.map((t) => [t.id, t]),
-)
+let noticeSeq = 0
 
 /** Inclusive cell bounds. Nothing can be built outside this box. */
 export type Bounds = { x0: number; z0: number; x1: number; z1: number; height: number }
+
+/** One placed piece. Stored against its ANCHOR cell — the minimum corner. */
+export type Placed = { id: string; rot: Rot }
 
 export type Zone = {
   id: string
   name: string
   bounds: Bounds
-  blocks: Map<string, string>
+  /** anchorKey -> what sits there. One entry per piece, not per cell. */
+  blocks: Map<string, Placed>
+  /**
+   * Every covered cellKey -> the anchorKey owning it. Derived from `blocks` and
+   * kept in step by `applyEdit`, never serialized.
+   *
+   * It earns its place twice: collision needs an O(1) "what is in this cell?"
+   * from inside useFrame, and right-clicking the far corner of a 3x2 table has
+   * to find the anchor so the whole table goes.
+   */
+  occupancy: Map<string, string>
 }
 
 /** A pad you stand on. Portals link two pads, and work in both directions. */
@@ -41,24 +46,113 @@ export type Portal = { id: string; a: Pad; b: Pad }
 // that the multiplayer version can route an edit to the right room, and
 // `by`/`at` so edits stay attributable and rewindable.
 export type Edit =
-  | { kind: 'place'; zone: string; x: number; y: number; z: number; block: string; by?: string; at?: number }
+  | {
+      kind: 'place'
+      zone: string
+      x: number
+      y: number
+      z: number
+      component: string
+      rot: Rot
+      by?: string
+      at?: number
+    }
   | { kind: 'remove'; zone: string; x: number; y: number; z: number; by?: string; at?: number }
 
 const HUB = 'mall'
 
 function makeZone(id: string, name: string, bounds: Bounds): Zone {
-  return { id, name, bounds, blocks: new Map<string, string>() }
+  return { id, name, bounds, blocks: new Map(), occupancy: new Map() }
 }
 
 export function inBounds(b: Bounds, x: number, y: number, z: number) {
   return x >= b.x0 && x <= b.x1 && z >= b.z0 && z <= b.z1 && y >= 0 && y < b.height
 }
 
+/* -------------------------------------------------------- footprints */
+
+/**
+ * Footprint dimensions after rotation. Odd quarter-turns swap width and depth;
+ * height never changes.
+ */
+export function footprint(c: Component, rot: Rot): [number, number, number] {
+  const [w, h, d] = c.size
+  return rot % 2 === 0 ? [w, h, d] : [d, h, w]
+}
+
+/** Every cellKey a component would cover if anchored at (x,y,z). */
+export function cellsFor(c: Component, rot: Rot, x: number, y: number, z: number): string[] {
+  const [W, H, D] = footprint(c, rot)
+  const out: string[] = []
+  for (let dy = 0; dy < H; dy++)
+    for (let dx = 0; dx < W; dx++)
+      for (let dz = 0; dz < D; dz++) out.push(cellKey(x + dx, y + dy, z + dz))
+  return out
+}
+
+/** Rebuild `occupancy` from `blocks`. For load and resize, not for edits. */
+export function reindex(zone: Zone) {
+  zone.occupancy = new Map()
+  for (const [anchor, placed] of zone.blocks) {
+    const comp = COMPONENT_BY_ID[placed.id]
+    if (!comp) continue
+    const [x, y, z] = anchor.split(',').map(Number)
+    for (const k of cellsFor(comp, placed.rot, x, y, z)) zone.occupancy.set(k, anchor)
+  }
+}
+
+export type PlaceCheck = { ok: true } | { ok: false; reason: string }
+
+/**
+ * The single placement predicate. The ghost preview and `applyEdit` both call
+ * this, so a green preview and an accepted edit cannot drift apart — the
+ * classic bug when two copies of the same rule live in two files.
+ */
+export function canPlace(
+  zone: Zone,
+  comp: Component,
+  rot: Rot,
+  x: number,
+  y: number,
+  z: number,
+  walker?: { x: number; z: number },
+): PlaceCheck {
+  const anchor = cellKey(x, y, z)
+
+  for (const k of cellsFor(comp, rot, x, y, z)) {
+    const [cx, cy, cz] = k.split(',').map(Number)
+
+    if (!inBounds(zone.bounds, cx, cy, cz)) {
+      return {
+        ok: false,
+        reason:
+          cy >= zone.bounds.height
+            ? `Can only build ${zone.bounds.height} blocks high`
+            : 'That does not fit inside the room',
+      }
+    }
+
+    // Occupied is fine only if it is this very piece being re-placed.
+    const owner = zone.occupancy.get(k)
+    if (owner !== undefined && owner !== anchor) {
+      return { ok: false, reason: 'Something is already there' }
+    }
+
+    // Never let you wall yourself in. A solid cell where the body stands leaves
+    // `slide` no free axis, so the walker could never get out again.
+    if (comp.solid && walker && bodyInCell(walker.x, walker.z, cx, cy, cz)) {
+      return { ok: false, reason: 'Cannot build where you are standing' }
+    }
+  }
+
+  return { ok: true }
+}
+
 /* --------------------------------------------------------- collision */
 // The walker is a small box in the XZ plane. It has no vertical movement, so
 // its feet are always at y=0 and it occupies cell layers y=0 and y=1. Both
-// matter: clicking bare ground places at y=0, but clicking a floor block's top
-// face places at y=1, so walls built on floors live in the upper layer.
+// matter: clicking bare ground places at y=0, but clicking a block's top face
+// places at y=1, so anything stacked one high still stops you.
 
 /** Half-width of the walker's body. A little wider than the capsule (0.22). */
 export const WALKER_RADIUS = 0.3
@@ -67,9 +161,11 @@ export const WALKER_RADIUS = 0.3
 const BODY_CELLS = 2
 
 export function isSolidAt(zone: Zone, x: number, y: number, z: number) {
-  const id = zone.blocks.get(cellKey(x, y, z))
-  if (id === undefined) return false
-  return BLOCK_BY_ID[id]?.solid ?? true
+  const anchor = zone.occupancy.get(cellKey(x, y, z))
+  if (anchor === undefined) return false
+  const placed = zone.blocks.get(anchor)
+  if (!placed) return false
+  return COMPONENT_BY_ID[placed.id]?.solid ?? true
 }
 
 /** Would the body standing at (x,z) overlap a solid cell? */
@@ -88,6 +184,21 @@ export function blocked(zone: Zone, x: number, z: number) {
 }
 
 /**
+ * Does the walker's body at (x,z) sit inside cell (cx,cy,cz)? Deliberately the
+ * same footprint `blocked` uses, so a cell this reports is exactly a cell that
+ * would trap the walker if something solid were placed there.
+ */
+export function bodyInCell(x: number, z: number, cx: number, cy: number, cz: number) {
+  if (cy < 0 || cy >= BODY_CELLS) return false
+  return (
+    cx >= Math.floor(x - WALKER_RADIUS) &&
+    cx <= Math.floor(x + WALKER_RADIUS) &&
+    cz >= Math.floor(z - WALKER_RADIUS) &&
+    cz <= Math.floor(z + WALKER_RADIUS)
+  )
+}
+
+/**
  * Move (dx,dz) from (x,z), one axis at a time. Testing the axes separately is
  * what lets you slide along a wall instead of stopping dead against it.
  */
@@ -99,20 +210,56 @@ export function slide(zone: Zone, x: number, z: number, dx: number, dz: number) 
   return { x: nx, z: nz }
 }
 
+/* ------------------------------------------------------------- store */
+
+const SAVE_KEY = 'mall'
+const SAVE_VERSION = 2
+
 export interface WorldState {
   zones: Record<string, Zone>
   portals: Portal[]
   current: string
 
+  /** Component id in hand. */
   selected: string
-  viewHeight: number
+  /** Orientation the next placement will use. */
+  heldRot: Rot
+  catalogOpen: boolean
+  /**
+   * Camera yaw in 90° steps, deliberately NOT wrapped to 0-3. The camera eases
+   * toward `turn * 90°`, and a wrapped value would read as a backwards 270°
+   * sweep on the 3 -> 0 step. Only ever used as an angle, never as an index.
+   */
   turn: number
+  /** 'build' paints on click; 'hand' drags the view instead. */
+  mode: 'build' | 'hand'
+  /**
+   * Orthographic zoom, roughly pixels per world unit. Lives here rather than on
+   * the camera so the HUD can show it and the culling can key off it.
+   */
+  zoom: number
+  /** Transient bottom-right messages, oldest first. */
+  notices: Notice[]
+  /**
+   * Cell the next click would fill. Lives in the store rather than in `Scene`
+   * so that only the ghost re-renders when it changes — from `Scene` it would
+   * drag every placed piece through reconciliation on each pointer move.
+   */
+  hover: { x: number; y: number; z: number } | null
   /** Set when the walker teleports, so the camera and body can snap. */
   spawn: { x: number; z: number } | null
 
   select: (id: string) => void
-  setViewHeight: (y: number) => void
+  rotateHeld: () => void
+  setCatalog: (open: boolean) => void
+  setHover: (cell: { x: number; y: number; z: number } | null) => void
   rotate: (dir: number) => void
+  setMode: (m: 'build' | 'hand') => void
+  setZoom: (z: number) => void
+  notify: (text: string) => void
+  dismiss: (id: number) => void
+  /** Resize the current zone's footprint. False if it would orphan pieces. */
+  resizeZone: (width: number, depth: number) => boolean
 
   applyEdit: (edit: Edit) => void
   addRoom: (name: string) => void
@@ -126,43 +273,121 @@ export interface WorldState {
 
 export const useWorld = create<WorldState>()((set, get) => ({
   zones: {
-    [HUB]: makeZone(HUB, 'Mall', { x0: -14, z0: -14, x1: 14, z1: 14, height: 8 }),
-    office: makeZone('office', 'My office', { x0: 0, z0: 0, x1: 9, z1: 7, height: 4 }),
+    [HUB]: makeZone(HUB, 'Mall', { x0: -14, z0: -14, x1: 14, z1: 14, height: HEIGHT }),
+    office: makeZone('office', 'My office', { x0: 0, z0: 0, x1: 9, z1: 7, height: HEIGHT }),
   },
   portals: [
     { id: 'p-office', a: { zone: HUB, x: 0, z: 0 }, b: { zone: 'office', x: 4, z: 0 } },
   ],
   current: HUB,
 
-  selected: BLOCK_TYPES[0].id,
-  viewHeight: 6,
+  selected: QUICK_PICKS[0].id,
+  heldRot: 0,
+  catalogOpen: false,
   turn: 0,
+  mode: 'build',
+  zoom: 38,
+  notices: [],
+  hover: null,
   spawn: null,
 
   select: (id) => set({ selected: id }),
-  setViewHeight: (y) => set({ viewHeight: Math.max(0, Math.min(12, y)) }),
-  rotate: (dir) => set({ turn: (get().turn + dir + 4) % 4 }),
+  rotateHeld: () => set({ heldRot: ((get().heldRot + 1) % 4) as Rot }),
+  setCatalog: (open) => set({ catalogOpen: open }),
 
-  // The single chokepoint. The bounds check you write here is exactly the
-  // check a server would run later to keep one contributor inside their plot.
+  // Pointer moves fire far faster than the cell under them changes. Bail on an
+  // unchanged cell so the ghost is not re-rendered sixty times a second while
+  // the cursor wanders around inside one square.
+  setHover: (cell) => {
+    const h = get().hover
+    if (h === cell) return
+    if (h && cell && h.x === cell.x && h.y === cell.y && h.z === cell.z) return
+    set({ hover: cell })
+  },
+  rotate: (dir) => set({ turn: get().turn + dir }),
+  setMode: (m) => set({ mode: m }),
+  setZoom: (z) => set({ zoom: Math.max(12, Math.min(140, z)) }),
+
+  // Repeats are dropped rather than stacked. A held drag against the height cap
+  // calls this dozens of times a second, and re-arming a timestamp here would
+  // re-render on every one of those frames.
+  notify: (text) => {
+    const { notices } = get()
+    if (notices.some((n) => n.text === text)) return
+    set({ notices: [...notices, { id: ++noticeSeq, text }] })
+  },
+  dismiss: (id) => set({ notices: get().notices.filter((n) => n.id !== id) }),
+
+  resizeZone: (width, depth) => {
+    const { zones, current, notify } = get()
+    const zone = zones[current]
+    const w = Math.max(2, Math.min(60, Math.round(width) || 0))
+    const d = Math.max(2, Math.min(60, Math.round(depth) || 0))
+
+    // The origin corner stays put; the far edge is the one that moves.
+    const bounds = { ...zone.bounds, x1: zone.bounds.x0 + w - 1, z1: zone.bounds.z0 + d - 1 }
+
+    // Refuse rather than delete. Shrinking past existing pieces would destroy
+    // work silently and there is no undo yet. Walk `occupancy`, not `blocks`:
+    // a table anchored inside the new bounds can still overhang them.
+    let outside = 0
+    for (const key of zone.occupancy.keys()) {
+      const [x, y, z] = key.split(',').map(Number)
+      if (!inBounds(bounds, x, y, z)) outside++
+    }
+    if (outside > 0) {
+      notify(`${outside} cell${outside === 1 ? '' : 's'} would fall outside — clear them first`)
+      return false
+    }
+
+    set({ zones: { ...zones, [zone.id]: { ...zone, bounds } } })
+    return true
+  },
+
+  // The single chokepoint. The checks here are exactly the checks a server
+  // would run later to keep one contributor inside their plot.
   applyEdit: (edit) => {
     const zone = get().zones[edit.zone]
     if (!zone) return
-    if (!inBounds(zone.bounds, edit.x, edit.y, edit.z)) return
-
-    const key = cellKey(edit.x, edit.y, edit.z)
-    // A held drag re-fires on the same cell dozens of times a second. Return
-    // before the Map copy when the edit would change nothing.
-    const noop = edit.kind === 'place'
-      ? zone.blocks.get(key) === edit.block
-      : !zone.blocks.has(key)
-    if (noop) return
 
     const blocks = new Map(zone.blocks)
-    if (edit.kind === 'place') blocks.set(key, edit.block)
-    else blocks.delete(key)
+    const occupancy = new Map(zone.occupancy)
 
-    set({ zones: { ...get().zones, [zone.id]: { ...zone, blocks } } })
+    if (edit.kind === 'remove') {
+      // Resolve the clicked cell to its owner first, so clicking the far corner
+      // of a conference table removes the table rather than nothing.
+      const anchor = occupancy.get(cellKey(edit.x, edit.y, edit.z))
+      if (anchor === undefined) return
+      const placed = blocks.get(anchor)
+      if (!placed) return
+
+      const comp = COMPONENT_BY_ID[placed.id]
+      const [ax, ay, az] = anchor.split(',').map(Number)
+      if (comp) for (const k of cellsFor(comp, placed.rot, ax, ay, az)) occupancy.delete(k)
+      blocks.delete(anchor)
+    } else {
+      const comp = COMPONENT_BY_ID[edit.component]
+      if (!comp) return
+      if (!canPlace(zone, comp, edit.rot, edit.x, edit.y, edit.z).ok) return
+
+      const anchor = cellKey(edit.x, edit.y, edit.z)
+      // A held drag re-fires on the same cell dozens of times a second. Return
+      // before the Map copies when the edit would change nothing.
+      const was = blocks.get(anchor)
+      if (was && was.id === edit.component && was.rot === edit.rot) return
+
+      // Re-placing over itself: clear the old cells before claiming new ones,
+      // or a rotation would leave stale occupancy behind.
+      if (was) {
+        const old = COMPONENT_BY_ID[was.id]
+        if (old) for (const k of cellsFor(old, was.rot, edit.x, edit.y, edit.z)) occupancy.delete(k)
+      }
+
+      blocks.set(anchor, { id: edit.component, rot: edit.rot })
+      for (const k of cellsFor(comp, edit.rot, edit.x, edit.y, edit.z)) occupancy.set(k, anchor)
+    }
+
+    set({ zones: { ...get().zones, [zone.id]: { ...zone, blocks, occupancy } } })
   },
 
   addRoom: (name) => {
@@ -172,7 +397,7 @@ export const useWorld = create<WorldState>()((set, get) => ({
     set({
       zones: {
         ...zones,
-        [id]: makeZone(id, name, { x0: 0, z0: 0, x1: 9, z1: 7, height: 4 }),
+        [id]: makeZone(id, name, { x0: 0, z0: 0, x1: 9, z1: 7, height: HEIGHT }),
       },
       portals: [
         ...portals,
@@ -186,27 +411,52 @@ export const useWorld = create<WorldState>()((set, get) => ({
 
   save: () => {
     const { zones, portals } = get()
+    // occupancy is derived, so it is never written. reindex rebuilds it.
     const flat = Object.fromEntries(
-      Object.entries(zones).map(([id, z]) => [id, { ...z, blocks: [...z.blocks] }]),
+      Object.entries(zones).map(([id, z]) => [
+        id,
+        { id: z.id, name: z.name, bounds: z.bounds, blocks: [...z.blocks] },
+      ]),
     )
-    localStorage.setItem('mall', JSON.stringify({ zones: flat, portals }))
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ version: SAVE_VERSION, zones: flat, portals }))
   },
 
   load: () => {
-    const raw = localStorage.getItem('mall')
+    const raw = localStorage.getItem(SAVE_KEY)
     if (!raw) return
+
+    type SavedZone = Omit<Zone, 'blocks' | 'occupancy'> & {
+      blocks: [string, Placed | string][]
+    }
     const parsed = JSON.parse(raw) as {
-      zones: Record<string, Omit<Zone, 'blocks'> & { blocks: [string, string][] }>
+      version?: number
+      zones: Record<string, SavedZone>
       portals: Portal[]
     }
+
     const zones = Object.fromEntries(
-      Object.entries(parsed.zones).map(([id, z]) => [id, { ...z, blocks: new Map(z.blocks) }]),
+      Object.entries(parsed.zones).map(([id, z]) => {
+        // v1 stored a bare type id per cell and had no rotation. It is a
+        // degenerate case of v2, so the migration is this one line.
+        const blocks = new Map<string, Placed>(
+          z.blocks.map(([k, v]) => [k, typeof v === 'string' ? { id: v, rot: 0 as Rot } : v]),
+        )
+        const zone: Zone = { ...z, blocks, occupancy: new Map() }
+        reindex(zone)
+        return [id, zone]
+      }),
     )
+
     set({ zones, portals: parsed.portals })
   },
 
   clearZone: () => {
     const zone = get().zones[get().current]
-    set({ zones: { ...get().zones, [zone.id]: { ...zone, blocks: new Map() } } })
+    set({
+      zones: {
+        ...get().zones,
+        [zone.id]: { ...zone, blocks: new Map(), occupancy: new Map() },
+      },
+    })
   },
 }))
