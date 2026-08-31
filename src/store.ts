@@ -1,8 +1,35 @@
 import { create } from 'zustand'
+import { CHUNK, cellKey, cellsFor, chunkOf, chunksInRange, footprint } from './cell'
 import { COMPONENT_BY_ID, QUICK_PICKS } from './components'
 import type { Component, Rot } from './components'
+import { ensureSession, syncEnabled } from './supabase'
+import {
+  flushEdits,
+  installFlushHooks,
+  loadChunkRange,
+  queueEdit,
+  setDesyncHandler,
+  subscribeChunks,
+  unsubscribeAll,
+} from './sync'
 
-export const cellKey = (x: number, y: number, z: number) => `${x},${y},${z}`
+/**
+ * Chunks loaded either side of the walker. Two matters: the walker re-evaluates
+ * on every chunk crossing, so the nearest unloaded cell is always at least one
+ * whole chunk (16 units) away. That margin is what lets us render everything we
+ * load — `blocked()` reads the in-memory occupancy map, and if loaded space
+ * ended where rendered space did, the walker would stroll through walls that
+ * exist in the database.
+ */
+const LOAD_RADIUS = 2
+
+/**
+ * Which chunk the walker was last seen in. Module scope rather than store
+ * state: it changes constantly as you walk and nothing should re-render for it.
+ */
+let interest: { zone: string; cx: number; cz: number } | null = null
+
+export { cellKey, cellsFor, footprint }
 
 /**
  * Every zone is this many courses tall, ground level through y = HEIGHT - 1.
@@ -71,24 +98,8 @@ export function inBounds(b: Bounds, x: number, y: number, z: number) {
 
 /* -------------------------------------------------------- footprints */
 
-/**
- * Footprint dimensions after rotation. Odd quarter-turns swap width and depth;
- * height never changes.
- */
-export function footprint(c: Component, rot: Rot): [number, number, number] {
-  const [w, h, d] = c.size
-  return rot % 2 === 0 ? [w, h, d] : [d, h, w]
-}
-
-/** Every cellKey a component would cover if anchored at (x,y,z). */
-export function cellsFor(c: Component, rot: Rot, x: number, y: number, z: number): string[] {
-  const [W, H, D] = footprint(c, rot)
-  const out: string[] = []
-  for (let dy = 0; dy < H; dy++)
-    for (let dx = 0; dx < W; dx++)
-      for (let dz = 0; dz < D; dz++) out.push(cellKey(x + dx, y + dy, z + dz))
-  return out
-}
+/* footprint and cellsFor moved to ./cell — sync.ts needs them and cannot import
+ * this module. Re-exported above so existing imports are unaffected. */
 
 /** Rebuild `occupancy` from `blocks`. For load and resize, not for edits. */
 export function reindex(zone: Zone) {
@@ -261,10 +272,26 @@ export interface WorldState {
   /** Resize the current zone's footprint. False if it would orphan pieces. */
   resizeZone: (width: number, depth: number) => boolean
 
-  applyEdit: (edit: Edit) => void
+  /**
+   * The one way the world changes. Pass `{ sync: false }` for edits that arrived
+   * from another client, or the two browsers echo each other forever.
+   */
+  applyEdit: (edit: Edit, opts?: { sync?: boolean }) => void
   addRoom: (name: string) => void
   goTo: (zone: string, x: number, z: number) => void
   clearSpawn: () => void
+
+  /** Sign in, load what is nearby, start listening. Call once on mount. */
+  connect: () => Promise<void>
+  /** Switch zones: drop every chunk channel and load around (x, z). */
+  enterZone: (zoneId: string, x: number, z: number) => Promise<void>
+  /**
+   * The walker's position, every frame. Cheap unless it crossed a chunk
+   * boundary, in which case the loaded set and the subscriptions both move.
+   */
+  observe: (x: number, z: number) => void
+  /** Re-read the chunks currently in range, discarding local state for them. */
+  refresh: () => Promise<void>
 
   save: () => void
   load: () => void
@@ -346,12 +373,18 @@ export const useWorld = create<WorldState>()((set, get) => ({
 
   // The single chokepoint. The checks here are exactly the checks a server
   // would run later to keep one contributor inside their plot.
-  applyEdit: (edit) => {
+  applyEdit: (edit, opts) => {
     const zone = get().zones[edit.zone]
     if (!zone) return
 
     const blocks = new Map(zone.blocks)
     const occupancy = new Map(zone.occupancy)
+
+    // The edit as it will go on the wire. Always addressed to the ANCHOR cell:
+    // the server has no occupancy map, so it cannot resolve a clicked cell to
+    // the piece that owns it. A remove sent with the clicked cell would delete
+    // nothing.
+    let wire = edit
 
     if (edit.kind === 'remove') {
       // Resolve the clicked cell to its owner first, so clicking the far corner
@@ -365,6 +398,8 @@ export const useWorld = create<WorldState>()((set, get) => ({
       const [ax, ay, az] = anchor.split(',').map(Number)
       if (comp) for (const k of cellsFor(comp, placed.rot, ax, ay, az)) occupancy.delete(k)
       blocks.delete(anchor)
+
+      wire = { ...edit, x: ax, y: ay, z: az }
     } else {
       const comp = COMPONENT_BY_ID[edit.component]
       if (!comp) return
@@ -388,6 +423,11 @@ export const useWorld = create<WorldState>()((set, get) => ({
     }
 
     set({ zones: { ...get().zones, [zone.id]: { ...zone, blocks, occupancy } } })
+
+    // Local state first, then the network. Your own pieces appear instantly;
+    // the 5s buffer only delays when other people see them. Rejected edits
+    // returned above, so nothing invalid is ever queued.
+    if (opts?.sync !== false) queueEdit(wire)
   },
 
   addRoom: (name) => {
@@ -406,10 +446,89 @@ export const useWorld = create<WorldState>()((set, get) => ({
     })
   },
 
-  goTo: (zone, x, z) => set({ current: zone, spawn: { x, z } }),
+  goTo: (zone, x, z) => {
+    // The buffer is zone-scoped, so anything still pending belongs to the zone
+    // we are leaving. Flush before switching or it broadcasts on the wrong
+    // channel.
+    flushEdits()
+    set({ current: zone, spawn: { x, z } })
+    void get().enterZone(zone, x, z)
+  },
+
+  connect: async () => {
+    if (!syncEnabled()) return
+    await ensureSession()
+    installFlushHooks()
+    // The server refuses edits that would overlap an existing piece. When that
+    // happens our optimistic local state is wrong, so re-read what is loaded.
+    setDesyncHandler(() => void get().refresh())
+    // (0,0) is a guess; `observe` corrects it on the walker's first frame.
+    await get().enterZone(get().current, 0, 0)
+  },
+
+  enterZone: async (zoneId, x, z) => {
+    if (!syncEnabled()) return
+    // `observe` keys off `current`, which goTo sets before calling us. Guard
+    // rather than silently loading a different zone than the caller asked for.
+    if (get().current !== zoneId) return
+
+    // Channels are per chunk of a specific zone, so none of them survive a move.
+    unsubscribeAll()
+    interest = null
+    get().observe(x, z)
+  },
+
+  /**
+   * Called every frame with the walker's position. Three comparisons and a
+   * return in the common case — only crossing a chunk boundary does any work.
+   */
+  observe: (x, z) => {
+    if (!syncEnabled()) return
+
+    const zone = get().current
+    const cx = chunkOf(x)
+    const cz = chunkOf(z)
+    if (interest && interest.zone === zone && interest.cx === cx && interest.cz === cz) return
+
+    interest = { zone, cx, cz }
+    void get().refresh()
+  },
+
+  refresh: async () => {
+    if (!interest) return
+    const { zone: zoneId, cx, cz } = interest
+    const r = LOAD_RADIUS
+
+    const blocks = await loadChunkRange(zoneId, cx - r, cx + r, cz - r, cz + r)
+    const zone = get().zones[zoneId]
+    if (!zone) return
+
+    // occupancy is derived and never stored, so rebuild it from the anchors.
+    const next: Zone = { ...zone, blocks, occupancy: new Map() }
+    reindex(next)
+    set({ zones: { ...get().zones, [zoneId]: next } })
+
+    // chunksInRange wants cell coordinates; any cell inside the chunk will do.
+    subscribeChunks(zoneId, chunksInRange(cx * CHUNK, cz * CHUNK, r), {
+      // sync: false — these came FROM the network. Re-queueing them would have
+      // two browsers echo each other forever.
+      onEdits: (edits) => {
+        for (const e of edits) get().applyEdit(e, { sync: false })
+      },
+      onReload: () => void get().refresh(),
+    })
+  },
   clearSpawn: () => set({ spawn: null }),
 
   save: () => {
+    if (syncEnabled()) {
+      // Postgres is the store now, and `blocks` holds only the chunks currently
+      // loaded around the walker. Writing that to localStorage would overwrite a
+      // complete local save with a partial world.
+      get().notify('Syncing automatically — local save is off')
+      return
+    }
+
     const { zones, portals } = get()
     // occupancy is derived, so it is never written. reindex rebuilds it.
     const flat = Object.fromEntries(

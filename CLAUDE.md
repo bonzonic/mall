@@ -23,6 +23,7 @@ Before implementing a solution:
 ### For small changes
 
 For simple changes such as:
+
 - styling adjustments
 - obvious bug fixes
 - renaming
@@ -33,6 +34,7 @@ Do not over-explain or unnecessarily propose multiple approaches. Just implement
 ### Help me understand the code
 
 When implementing something substantial, make sure I can understand:
+
 - what the important components are
 - how data flows through the system
 - why the chosen approach works
@@ -43,7 +45,7 @@ Do not explain every line unless I ask.
 
 ### Explain with pictures, not code
 
-When I am trying to *understand* something, code snippets are the **hardest** way for me to
+When I am trying to _understand_ something, code snippets are the **hardest** way for me to
 follow it. Prose walls are almost as bad. What works is seeing how the pieces fit together.
 
 - **Lead with a diagram or an analogy**, not a snippet. Trees, pipelines, before/after pairs,
@@ -51,7 +53,7 @@ follow it. Prose walls are almost as bad. What works is seeing how the pieces fi
 - **Use Mermaid, not ASCII art, for anything graph-shaped** — boxes and arrows, trees,
   containment, pipelines. Obsidian renders ```mermaid fences natively, and the vault has
   mermaid plugins installed for viewing them properly. Keep ASCII only for genuinely
-  *spatial* pictures Mermaid cannot express (converging perspective lines, the corners of a
+  _spatial_ pictures Mermaid cannot express (converging perspective lines, the corners of a
   cube), and say why it stayed a picture.
 - Mermaid label safety: wrap every label in `"…"`, use `<br/>` for line breaks, and avoid raw
   `<`, `>` and `#` inside labels — write `Canvas`, not `<Canvas>`.
@@ -61,7 +63,7 @@ follow it. Prose walls are almost as bad. What works is seeing how the pieces fi
 - **Ground the diagram in this project's actual objects** — our real scene tree, our real
   values — not a generic textbook example.
 - **Code is for implementing, not for learning.** If a snippet genuinely is the clearest
-  thing, keep it to a couple of lines and put it *after* the picture, as confirmation.
+  thing, keep it to a couple of lines and put it _after_ the picture, as confirmation.
 - Verify numbers and API behaviour by running them rather than recalling them, and say so
   when you have.
 
@@ -70,6 +72,7 @@ follow it. Prose walls are almost as bad. What works is seeing how the pieces fi
 Do not assume that generated code should automatically be accepted.
 
 When appropriate, point out:
+
 - assumptions you are making
 - areas that could cause bugs
 - architectural concerns
@@ -80,6 +83,7 @@ Prefer solutions that fit the existing architecture rather than introducing unne
 ### Important principle
 
 Optimize for both:
+
 1. Shipping the project efficiently
 2. Helping me develop engineering judgment and understand important parts of the system
 
@@ -90,10 +94,10 @@ I am comfortable with Claude writing implementation code. I want to retain owner
 Two folders in the Obsidian vault, under
 `C:\Users\wongn\OneDrive\Documents\Obsidian Vault\mall\`:
 
-| folder | holds |
-|---|---|
-| `architecture/` | reference notes — living documents, no date prefix |
-| `plans/` | plans for specific pieces of work, `YYYY-MM-DD` prefixed |
+| folder          | holds                                                    |
+| --------------- | -------------------------------------------------------- |
+| `architecture/` | reference notes — living documents, no date prefix       |
+| `plans/`        | plans for specific pieces of work, `YYYY-MM-DD` prefixed |
 
 When something architecturally significant comes up while we work — a load-bearing
 decision, a non-obvious invariant, a trade-off that will bite later, a convention a new
@@ -128,5 +132,5 @@ contributor would get wrong — write it up there without being asked.
 - Mark anything superseded rather than deleting it — knowing what we tried and dropped is
   most of the value.
 
-The bar for writing a note: *would someone new to this codebase get it wrong without being
-told?* Routine work does not need one.
+The bar for writing a note: _would someone new to this codebase get it wrong without being
+told?_ Routine work does not need one.

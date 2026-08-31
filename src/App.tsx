@@ -57,7 +57,12 @@ function Boundary({ bounds }: { bounds: Bounds }) {
     <>
       <mesh position={[centre[0], 0.004, centre[2]]} rotation={[-Math.PI / 2, 0, 0]}>
         <planeGeometry args={[w, d]} />
-        <meshBasicMaterial color="#4f7f96" transparent opacity={0.09} />
+        {/* depthWrite off, and it matters. This tint and drei's Grid are both
+            transparent, sit 2mm apart, and share a centre, so three's back-to-front
+            sort between them flips as the camera orbits. Whenever the tint won and
+            drew first it stamped depth across the whole plot, and the grid just
+            below failed the depth test — grid lines vanishing inside the room only. */}
+        <meshBasicMaterial color="#4f7f96" transparent opacity={0.09} depthWrite={false} />
       </mesh>
       <lineSegments position={centre}>
         <edgesGeometry args={[geo]} />
@@ -166,6 +171,11 @@ function Walker({ pos }: { pos: React.RefObject<THREE.Vector3> }) {
       body.current.rotation.y = Math.atan2(move.x, move.z)
     }
     if (body.current && pos.current) body.current.position.copy(pos.current)
+
+    // Chunk-scoped loading and channel subscriptions follow the walker. Safe to
+    // call every frame: it compares two integers and returns unless we just
+    // crossed a chunk boundary.
+    if (pos.current) useWorld.getState().observe(pos.current.x, pos.current.z)
 
     // Teleport: step onto a pad. The cooldown clears only once you have
     // walked off the destination pad, or you would bounce forever.
